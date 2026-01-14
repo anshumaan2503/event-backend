@@ -14,7 +14,7 @@ public interface EventRepository extends JpaRepository<EventEntity, Long> {
 
     Optional<EventEntity> findByEventId(String eventId);
 
-    // ✅ NEW: Fetch all existing events for batch ingest in ONE query
+
     List<EventEntity> findAllByEventIdIn(List<String> eventIds);
 
     List<EventEntity> findByMachineIdAndEventTimeGreaterThanEqualAndEventTimeLessThan(

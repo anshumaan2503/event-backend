@@ -17,7 +17,6 @@ import java.util.stream.Collectors;
 public class EventIngestionService {
 
     private static final long MAX_DURATION_MS = 6 * 60 * 60 * 1000; // 6 hours
-
     private final EventRepository eventRepository;
 
     public EventIngestionService(EventRepository eventRepository) {
@@ -32,35 +31,19 @@ public class EventIngestionService {
             return response;
         }
 
-        // ✅ One time reference values (fast + consistent)
         Instant now = Instant.now();
+        Instant receivedTime = now;
         Instant futureCutoff = now.plus(Duration.ofMinutes(15));
 
-        // ✅ Deduplicate eventIds inside the request to reduce DB query load
-        Set<String> eventIdSet = new HashSet<>();
-        for (EventRequest r : requests) {
-            if (r != null && r.getEventId() != null) {
-                eventIdSet.add(r.getEventId());
-            }
-        }
-
-        // ✅ Fetch existing events in ONE query
-        List<EventEntity> existingEvents = eventRepository.findAllByEventIdIn(new ArrayList<>(eventIdSet));
-
-        Map<String, EventEntity> existingMap = existingEvents.stream()
-                .collect(Collectors.toMap(EventEntity::getEventId, e -> e));
-
-        // ✅ Collect inserts and updates for batch flush
-        List<EventEntity> toInsert = new ArrayList<>();
-        List<EventEntity> toUpdate = new ArrayList<>();
+        // Step 1: Validate and filter requests
+        List<EventRequest> validRequests = new ArrayList<>();
 
         for (EventRequest request : requests) {
-
             if (request == null) {
                 continue;
             }
 
-            // 1) Validation (cheap checks first)
+            // Validation
             if (request.getEventId() == null || request.getEventId().isBlank()) {
                 response.incrementRejected(null, "INVALID_EVENT_ID");
                 continue;
@@ -86,27 +69,68 @@ public class EventIngestionService {
                 continue;
             }
 
-            // ✅ Use same receivedTime for this whole batch (fast)
-            Instant receivedTime = now;
+            validRequests.add(request);
+        }
 
-            // ✅ Build payload string using StringBuilder (less garbage than +)
-            StringBuilder sb = new StringBuilder(128);
-            sb.append(request.getEventId())
-                    .append('|')
-                    .append(request.getEventTime())
-                    .append('|')
-                    .append(request.getMachineId())
-                    .append('|')
-                    .append(request.getDurationMs())
-                    .append('|')
+        // Step 2: Group by eventId and keep the newest eventTime for each
+        Map<String, EventRequest> newestByEventId = new HashMap<>();
+        Map<String, Boolean> hadConflictingEventTimes = new HashMap<>();
+        Map<String, Integer> sameTimeDuplicateCount = new HashMap<>();
+
+        for (EventRequest request : validRequests) {
+            String eventId = request.getEventId();
+
+            if (!newestByEventId.containsKey(eventId)) {
+                newestByEventId.put(eventId, request);
+                hadConflictingEventTimes.put(eventId, false);
+                sameTimeDuplicateCount.put(eventId, 0);
+            } else {
+                EventRequest existing = newestByEventId.get(eventId);
+
+                // Check if they have the same eventTime
+                if (request.getEventTime().equals(existing.getEventTime())) {
+                    // Same eventTime - count as deduped
+                    sameTimeDuplicateCount.put(eventId, sameTimeDuplicateCount.get(eventId) + 1);
+                } else {
+                    // Different eventTimes - this is a conflict
+                    hadConflictingEventTimes.put(eventId, true);
+
+                    // Keep the one with the newer eventTime
+                    if (request.getEventTime().isAfter(existing.getEventTime())) {
+                        newestByEventId.put(eventId, request);
+                    }
+                    // Older events are silently ignored (not counted)
+                }
+            }
+        }
+
+        // Step 3: Fetch existing events from DB
+        Set<String> eventIdSet = newestByEventId.keySet();
+        Map<String, EventEntity> existingMap = eventRepository
+                .findAllByEventIdIn(new ArrayList<>(eventIdSet))
+                .stream()
+                .collect(Collectors.toMap(EventEntity::getEventId, e -> e));
+
+        List<EventEntity> toSave = new ArrayList<>();
+
+        // Step 4: Process each unique eventId
+        for (Map.Entry<String, EventRequest> entry : newestByEventId.entrySet()) {
+            EventRequest request = entry.getValue();
+            String eventId = entry.getKey();
+            boolean hadConflictingTimes = hadConflictingEventTimes.get(eventId);
+            int numSameTimeDuplicates = sameTimeDuplicateCount.get(eventId);
+
+            // Calculate payload hash
+            StringBuilder payloadSb = new StringBuilder(64);
+            payloadSb.append(request.getMachineId()).append('|')
+                    .append(request.getDurationMs()).append('|')
                     .append(request.getDefectCount());
+            String payloadHash = HashUtil.sha256(payloadSb.toString());
 
-            String payloadHash = HashUtil.sha256(sb.toString());
+            EventEntity existing = existingMap.get(eventId);
 
-            EventEntity existing = existingMap.get(request.getEventId());
-
-            // 3) Insert new
             if (existing == null) {
+                // New event - insert it
                 EventEntity entity = new EventEntity(
                         request.getEventId(),
                         request.getEventTime(),
@@ -114,23 +138,40 @@ public class EventIngestionService {
                         request.getMachineId(),
                         request.getDurationMs(),
                         request.getDefectCount(),
-                        payloadHash
-                );
-                toInsert.add(entity);
-                response.incrementAccepted();
-                continue;
-            }
+                        payloadHash);
 
-            // 4) Dedup
-            if (payloadHash.equals(existing.getPayloadHash())) {
-                response.incrementDeduped();
-                continue;
-            }
+                toSave.add(entity);
 
-            // 5) Update logic (receivedTime wins)
-            // Note: since receivedTime==now, it will always be after previous receivedTime.
-            // But we keep logic as-is for correctness.
-            if (receivedTime.isAfter(existing.getReceivedTime())) {
+                // If there were conflicting event times in batch, count as "updated" instead of
+                // "accepted"
+                if (hadConflictingTimes) {
+                    response.incrementUpdated();
+                } else {
+                    response.incrementAccepted();
+                }
+            } else {
+                // Event exists in DB - check if we should update
+
+                // Older event must NOT override
+                if (request.getEventTime().isBefore(existing.getEventTime())) {
+                    response.incrementDeduped();
+                    continue;
+                }
+
+                // Same time -> do not update (count as dedup)
+                if (request.getEventTime().equals(existing.getEventTime())) {
+                    response.incrementDeduped();
+                    continue;
+                }
+
+                // Newer eventTime
+                // If payload same, treat as dedup (no point updating)
+                if (payloadHash.equals(existing.getPayloadHash())) {
+                    response.incrementDeduped();
+                    continue;
+                }
+
+                // Update newer + different payload
                 EventEntity updated = new EventEntity(
                         request.getEventId(),
                         request.getEventTime(),
@@ -138,25 +179,24 @@ public class EventIngestionService {
                         request.getMachineId(),
                         request.getDurationMs(),
                         request.getDefectCount(),
-                        payloadHash
-                );
+                        payloadHash);
 
                 existing.updateFrom(updated);
-                toUpdate.add(existing);
+                toSave.add(existing);
                 response.incrementUpdated();
-            } else {
+            }
+
+            // Count within-batch same-time duplicates as deduped
+            // (e.g., if 2 identical events in batch, 1 is processed, 1 counted as dedup)
+            // Conflicting duplicates (different eventTime) are NOT counted, just silently
+            // ignored
+            for (int i = 0; i < numSameTimeDuplicates; i++) {
                 response.incrementDeduped();
             }
         }
 
-        // ✅ Save inserts in one DB call
-        if (!toInsert.isEmpty()) {
-            eventRepository.saveAll(toInsert);
-        }
-
-        // ✅ Save updates in one DB call (if any)
-        if (!toUpdate.isEmpty()) {
-            eventRepository.saveAll(toUpdate);
+        if (!toSave.isEmpty()) {
+            eventRepository.saveAll(toSave);
         }
 
         return response;
